@@ -477,6 +477,525 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       );
     },
   );
+  // --- High-level helpers for smaller/local models --------------------------
+  //
+  // These helpers intentionally normalize Aula's large API responses before
+  // returning them to the model. Small/local LLMs are much more reliable when
+  // they receive compact task-specific JSON rather than raw Aula payloads.
+
+  function copenhagenDateTime(value?: string | null): {
+    date: string | null;
+    time: string | null;
+  } {
+    if (!value) return { date: null, time: null };
+
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      return { date: null, time: null };
+    }
+
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/Copenhagen',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+
+    const get = (type: Intl.DateTimeFormatPartTypes) =>
+      parts.find((p) => p.type === type)?.value ?? '';
+
+    return {
+      date: `${get('year')}-${get('month')}-${get('day')}`,
+      time: `${get('hour')}:${get('minute')}`,
+    };
+  }
+
+  server.registerTool(
+    'aula.children.calendar',
+    {
+      title: 'Children school schedule',
+      description:
+        'Get a compact school schedule for all children of the logged-in guardian. ' +
+        'No child/profile IDs are required. Prefer this tool for questions about ' +
+        'subjects, classes or lessons today, tomorrow, this week or next week. ' +
+        'Times are already converted to Europe/Copenhagen.',
+      inputSchema: {
+        range: z
+          .enum(['today', 'tomorrow', 'this_week', 'next_week'])
+          .default('this_week')
+          .optional()
+          .describe(
+            'Calendar window. Use this instead of calculating dates manually.',
+          ),
+      },
+    },
+    async (args) => {
+      const client = await context.getClient();
+
+      // Aula calendar calls may 403 until the guardian profile has been
+      // activated for the current session.
+      await context.getGuardianUserId();
+
+      const profilesData = await client.getProfilesByLogin();
+
+      const children = (profilesData.profiles ?? [])
+        .flatMap((profile) => profile.children ?? [])
+        .map((child) => ({
+          id: child.id,
+          name: child.name,
+          institutionName: child.institutionProfile?.institutionName ?? null,
+        }))
+        .filter((child) => typeof child.id === 'number');
+
+      const profileIds = children.map((child) => child.id);
+
+      if (profileIds.length === 0) {
+        return jsonContent({
+          range: args.range ?? 'this_week',
+          children: [],
+        });
+      }
+
+      const window = resolveCalendarRange(args.range ?? 'this_week');
+
+      const events = await client.getCalendarEvents({
+        profileIds,
+        start: window.start,
+        end: window.end,
+      });
+
+      const output = children.map((child) => {
+        const childLessons = events
+          .filter(
+            (event) =>
+              event.type === 'lesson' &&
+              Array.isArray(event.belongsToProfiles) &&
+              event.belongsToProfiles.includes(child.id),
+          )
+          .map((event) => {
+            const start = copenhagenDateTime(event.startDateTime);
+            const end = copenhagenDateTime(event.endDateTime);
+
+            return {
+              date: start.date,
+              subject: event.title ?? null,
+              start: start.time,
+              end: end.time,
+              teachers:
+                event.lesson?.participants
+                  ?.map((participant) => participant.teacherName)
+                  .filter(
+                    (name): name is string =>
+                      typeof name === 'string' && name.length > 0,
+                  ) ?? [],
+              room: event.primaryResource?.name ?? null,
+            };
+          })
+          .sort((a, b) => {
+            const aKey = `${a.date ?? ''} ${a.start ?? ''}`;
+            const bKey = `${b.date ?? ''} ${b.start ?? ''}`;
+            return aKey.localeCompare(bKey);
+          });
+
+        const days = new Map<string, typeof childLessons>();
+
+        for (const lesson of childLessons) {
+          const date = lesson.date ?? 'unknown';
+          const existing = days.get(date) ?? [];
+          existing.push(lesson);
+          days.set(date, existing);
+        }
+
+        return {
+          name: child.name,
+          institutionName: child.institutionName,
+          lessonCount: childLessons.length,
+          days: Array.from(days.entries()).map(([date, lessons]) => ({
+            date,
+            lessons: lessons.map(({ date: _date, ...lesson }) => lesson),
+          })),
+        };
+      });
+
+      return jsonContent({
+        range: args.range ?? 'this_week',
+        timezone: 'Europe/Copenhagen',
+        children: output,
+      });
+    },
+  );
+
+  server.registerTool(
+    'aula.messages.recent',
+    {
+      title: 'Recent Aula messages',
+      description:
+        'Get a compact view of recent Aula message threads, including sender, date, ' +
+        'plain-text message content and attachment metadata. No thread IDs are required. ' +
+        'Prefer this tool for questions about recent messages or attachments. ' +
+        'Use aula.messages.get_attachment with the returned threadId and attachmentIndex ' +
+        'when the user wants an attachment downloaded.',
+      inputSchema: {
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(10)
+          .default(5)
+          .optional()
+          .describe('Maximum number of recent threads to read. Defaults to 5.'),
+      },
+    },
+    async (args) => {
+      const client = await context.getClient();
+
+      await context.getGuardianUserId();
+
+      const limit = args.limit ?? 5;
+
+      const threads = await client.getThreads({
+        page: 0,
+        pageSize: limit,
+      });
+
+      const out = [];
+
+      for (const thread of threads.slice(0, limit)) {
+        if (typeof thread.id !== 'number') continue;
+
+        try {
+          const data = await client.getMessagesForThread(thread.id);
+          const messages = data.messages ?? [];
+
+          let flattenedAttachmentIndex = 0;
+
+          const compactMessages = messages.map((message) => {
+            const when = copenhagenDateTime(message.sendDateTime);
+
+            const attachments = (message.attachments ?? []).map((attachment) => {
+              const index = flattenedAttachmentIndex;
+              flattenedAttachmentIndex += 1;
+
+              return {
+                attachmentIndex: index,
+                filename: attachment.file?.name ?? null,
+                mediaType: attachment.file?.mediaType ?? null,
+                sizeBytes: attachment.file?.size ?? null,
+                downloadable: Boolean(attachment.file?.url),
+              };
+            });
+
+            return {
+              date: when.date,
+              time: when.time,
+              sender: message.sender?.fullName ?? null,
+              subject: message.subject ?? null,
+              text:
+                message.text?.plain ??
+                message.text?.html ??
+                null,
+              attachments,
+            };
+          });
+
+          returnThread:
+          out.push({
+            threadId: thread.id,
+            subject: data.subject ?? null,
+            messageCount: compactMessages.length,
+            attachmentCount: flattenedAttachmentIndex,
+            messages: compactMessages,
+          });
+        } catch (e) {
+          if (e instanceof AulaStepUpRequiredError) {
+            out.push({
+              threadId: thread.id,
+              subject: null,
+              error: 'step_up_required',
+              message:
+                'Sensitive thread requires a fresh Aula/MitID login before it can be read.',
+            });
+            continue;
+          }
+
+          throw e;
+        }
+      }
+
+      return jsonContent({
+        timezone: 'Europe/Copenhagen',
+        threadCount: out.length,
+        threads: out,
+      });
+    },
+  );
+
+
+  server.registerTool(
+    'aula.briefing.context',
+    {
+      title: 'Aula briefing context',
+      description:
+        'Build a compact Danish briefing context from calendar, recent messages, recent posts ' +
+        'and attachment metadata. Preserve original Danish source text. Every item has a sourceId ' +
+        'so a summarizer can cite where a conclusion came from.',
+      inputSchema: {
+        range: z
+          .enum(['today', 'tomorrow', 'this_week', 'next_week'])
+          .default('tomorrow')
+          .optional(),
+        messageLimit: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .default(10)
+          .optional(),
+        postLimit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(10)
+          .optional(),
+      },
+    },
+    async (args) => {
+      const client = await context.getClient();
+
+      await context.getGuardianUserId();
+
+      const range = args.range ?? 'tomorrow';
+      const messageLimit = args.messageLimit ?? 10;
+      const postLimit = args.postLimit ?? 10;
+
+      // -------------------------------------------------------
+      // Calendar
+      // -------------------------------------------------------
+
+      const profilesData = await client.getProfilesByLogin();
+
+      const children = (profilesData.profiles ?? [])
+        .flatMap((profile) => profile.children ?? [])
+        .map((child) => ({
+          id: child.id,
+          name: child.name,
+          institutionName: child.institutionProfile?.institutionName ?? null,
+        }))
+        .filter((child) => typeof child.id === 'number');
+
+      const profileIds = children.map((child) => child.id);
+      const window = resolveCalendarRange(range);
+
+      const events =
+        profileIds.length > 0
+          ? await client.getCalendarEvents({
+              profileIds,
+              start: window.start,
+              end: window.end,
+            })
+          : [];
+
+      const calendar = children.map((child) => {
+        const lessons = events
+          .filter(
+            (event) =>
+              event.type === 'lesson' &&
+              Array.isArray(event.belongsToProfiles) &&
+              event.belongsToProfiles.includes(child.id),
+          )
+          .map((event, eventIndex) => {
+            const start = copenhagenDateTime(event.startDateTime);
+            const end = copenhagenDateTime(event.endDateTime);
+
+            return {
+              sourceId:
+                `calendar:${child.id}:${start.date ?? 'unknown'}:` +
+                `${start.time ?? 'unknown'}:${eventIndex}`,
+              sourceType: 'calendar',
+              childName: child.name,
+              date: start.date,
+              subject: event.title ?? null,
+              start: start.time,
+              end: end.time,
+              teachers:
+                event.lesson?.participants
+                  ?.map((participant) => participant.teacherName)
+                  .filter(
+                    (name): name is string =>
+                      typeof name === 'string' && name.length > 0,
+                  ) ?? [],
+              room: event.primaryResource?.name ?? null,
+            };
+          })
+          .sort((a, b) =>
+            `${a.date ?? ''} ${a.start ?? ''}`.localeCompare(
+              `${b.date ?? ''} ${b.start ?? ''}`,
+            ),
+          );
+
+        return {
+          childName: child.name,
+          institutionName: child.institutionName,
+          lessons,
+        };
+      });
+
+      // -------------------------------------------------------
+      // Messages
+      // -------------------------------------------------------
+
+      const threads = await client.getThreads({
+        page: 0,
+        pageSize: messageLimit,
+      });
+
+      const recentMessages = [];
+
+      for (const thread of threads.slice(0, messageLimit)) {
+        if (typeof thread.id !== 'number') continue;
+
+        try {
+          const data = await client.getMessagesForThread(thread.id);
+          const messages = data.messages ?? [];
+
+          let flattenedAttachmentIndex = 0;
+
+          const compactMessages = messages.map((message, messageIndex) => {
+            const when = copenhagenDateTime(message.sendDateTime);
+
+            const attachments = (message.attachments ?? []).map((attachment) => {
+              const attachmentIndex = flattenedAttachmentIndex;
+              flattenedAttachmentIndex += 1;
+
+              return {
+                sourceId: `attachment:${thread.id}:${attachmentIndex}`,
+                sourceType: 'attachment',
+                threadId: thread.id,
+                attachmentIndex,
+                filename: attachment.file?.name ?? null,
+                mediaType: attachment.file?.mediaType ?? null,
+                sizeBytes: attachment.file?.size ?? null,
+                downloadable: Boolean(attachment.file?.url),
+              };
+            });
+
+            return {
+              sourceId: `message:${thread.id}:${messageIndex}`,
+              sourceType: 'message',
+              threadId: thread.id,
+              threadSubject: data.subject ?? null,
+              sourceDate: when.date,
+              sourceTime: when.time,
+              sender: message.sender?.fullName ?? null,
+              subject: message.subject ?? null,
+              sourceText:
+                message.text?.plain ??
+                message.text?.html ??
+                null,
+              attachments,
+            };
+          });
+
+          recentMessages.push(...compactMessages);
+        } catch (e) {
+          if (e instanceof AulaStepUpRequiredError) {
+            recentMessages.push({
+              sourceId: `message-thread:${thread.id}`,
+              sourceType: 'message',
+              threadId: thread.id,
+              error: 'step_up_required',
+              sourceText:
+                'Følsom besked kræver nyt Aula/MitID-login før den kan læses.',
+            });
+            continue;
+          }
+
+          throw e;
+        }
+      }
+
+      // -------------------------------------------------------
+      // Posts
+      // -------------------------------------------------------
+
+      const postData = (await client.getPosts({
+        limit: postLimit,
+      })) as { posts?: unknown[] };
+
+      const rawPosts = Array.isArray(postData.posts) ? postData.posts : [];
+
+      const recentPosts = rawPosts.map((post: any, index: number) => ({
+        sourceId: `post:${String(post.id ?? index)}`,
+        sourceType: 'post',
+        sourceDate:
+          copenhagenDateTime(
+            post.publishDate ??
+            post.createdDateTime ??
+            post.date ??
+            null,
+          ).date,
+        author:
+          post.author?.name ??
+          post.authorName ??
+          null,
+        title:
+          post.title ??
+          post.subject ??
+          null,
+        sourceText:
+          post.text?.plain ??
+          post.text?.html ??
+          post.text ??
+          post.body ??
+          null,
+      }));
+
+      return jsonContent({
+        language: 'da',
+        timezone: 'Europe/Copenhagen',
+        generatedAt: new Date().toISOString(),
+        range,
+        calendar,
+        recentMessages,
+        recentPosts,
+      });
+    },
+  );
+
+  server.registerTool(
+    'aula.posts.recent',
+    {
+      title: 'Recent Aula posts',
+      description:
+        'Get recent Aula school/class posts for the logged-in guardian. ' +
+        'No profile IDs or other Aula context are required.',
+      inputSchema: {
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(10)
+          .optional(),
+      },
+    },
+    async (args) => {
+      const client = await context.getClient();
+
+      // Prime the guardian profile so posts work reliably in a fresh MCP session.
+      await context.getGuardianUserId();
+
+      const data = await client.getPosts({
+        limit: args.limit ?? 10,
+      });
+
+      return jsonContent(data);
+    },
+  );
 
   // --- aula.raw_request (gated) --------------------------------------------
 
